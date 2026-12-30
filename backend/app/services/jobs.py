@@ -1,9 +1,16 @@
-"""Tiny in-process background job runner persisted to the `jobs` table."""
+"""Tiny in-process background job runner persisted to the `jobs` table.
+
+Jobs always run on the application's main event loop. Callers may live on that loop
+(async routes, the scheduler) or in a worker thread (FastAPI runs plain ``def``
+routes in a threadpool); :class:`JobManager` hands work to the loop thread-safely
+in both cases.
+"""
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Union
 
 from ..db import session_scope
 from ..models import Job, utcnow
@@ -16,8 +23,9 @@ MAX_EVENTS = 200
 class JobControl:
     """Handle passed to running jobs for progress, events and pause/cancel."""
 
-    def __init__(self, job_id: int):
+    def __init__(self, job_id: int, loop: Optional[asyncio.AbstractEventLoop] = None):
         self.job_id = job_id
+        self.loop = loop
         self.cancelled = False
         self._resume = asyncio.Event()
         self._resume.set()
@@ -29,17 +37,24 @@ class JobControl:
     def paused(self) -> bool:
         return not self._resume.is_set()
 
+    def _on_loop(self, fn: Callable[[], None]) -> None:
+        """asyncio.Event is not thread-safe: mutate it on the job's loop."""
+        if self.loop is None or _running_loop() is self.loop:
+            fn()
+        else:
+            self.loop.call_soon_threadsafe(fn)
+
     def pause(self) -> None:
-        self._resume.clear()
         _set_status(self.job_id, "paused")
+        self._on_loop(self._resume.clear)
 
     def resume(self) -> None:
         _set_status(self.job_id, "running")
-        self._resume.set()
+        self._on_loop(self._resume.set)
 
     def cancel(self) -> None:
         self.cancelled = True
-        self._resume.set()
+        self._on_loop(self._resume.set)
 
     async def checkpoint(self) -> bool:
         """Wait while paused. Returns False if cancelled."""
@@ -74,13 +89,33 @@ def _set_status(job_id: int, status: str, **fields: Any) -> None:
                 setattr(j, k, v)
 
 
+def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
 JobFn = Callable[[JobControl, dict[str, Any]], Awaitable[Optional[dict[str, Any]]]]
 
 
 class JobManager:
     def __init__(self) -> None:
         self.controls: dict[int, JobControl] = {}
-        self.tasks: dict[int, asyncio.Task[None]] = {}
+        self.tasks: dict[int, Union[asyncio.Task[None], concurrent.futures.Future[None]]] = {}
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Called once at startup with the application's event loop."""
+        self.loop = loop
+
+    def _target_loop(self) -> asyncio.AbstractEventLoop:
+        running = _running_loop()
+        if running is not None:
+            return running
+        if self.loop is None or self.loop.is_closed():
+            raise RuntimeError("Job manager is not bound to an event loop (app not started?)")
+        return self.loop
 
     def create(self, kind: str, params: dict[str, Any], user_id: Optional[int] = None) -> int:
         with session_scope() as db:
@@ -90,7 +125,8 @@ class JobManager:
             return j.id
 
     def start(self, job_id: int, fn: JobFn, params: dict[str, Any]) -> JobControl:
-        ctl = JobControl(job_id)
+        loop = self._target_loop()
+        ctl = JobControl(job_id, loop)
         with session_scope() as db:
             j = db.get(Job, job_id)
             if j:
@@ -117,7 +153,10 @@ class JobManager:
                 self.controls.pop(job_id, None)
                 self.tasks.pop(job_id, None)
 
-        self.tasks[job_id] = asyncio.create_task(runner())
+        if _running_loop() is loop:
+            self.tasks[job_id] = loop.create_task(runner())
+        else:  # called from a worker thread (sync route)
+            self.tasks[job_id] = asyncio.run_coroutine_threadsafe(runner(), loop)
         return ctl
 
     def submit(self, kind: str, fn: JobFn, params: dict[str, Any], user_id: Optional[int] = None) -> int:

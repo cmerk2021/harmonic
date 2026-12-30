@@ -31,6 +31,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     config.ensure_dirs()
     init_engine(f"sqlite:///{config.db_path}")
     migrate()
+    from .services.jobs import manager
+
+    manager.bind_loop(asyncio.get_running_loop())
     tasks: list[asyncio.Task[None]] = []
     if config.navidrome_url:
         from .services.enrich import resume_after_restart
