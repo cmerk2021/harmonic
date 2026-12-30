@@ -8,4 +8,4 @@ backend/tests
 .github
 *.md
 !README.md
-data
+/data

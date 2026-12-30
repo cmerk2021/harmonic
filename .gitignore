@@ -4,7 +4,8 @@ frontend/dist/
 __pycache__/
 *.pyc
 .pytest_cache/
-data/
+/data/
+/backend/data/
 *.db
 .env
 backend/static/
