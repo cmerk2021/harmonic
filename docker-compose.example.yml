@@ -1,0 +1,19 @@
+services:
+  harmonic:
+    image: ghcr.io/cmerk2021/harmonic:latest
+    container_name: harmonic
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      NAVIDROME_URL: "http://navidrome:4533"   # required: base URL of your Navidrome server
+      # APP_SECRET: "change-me-to-a-long-random-string"  # optional; auto-generated in /data if unset
+      # LOG_LEVEL: "INFO"
+      # Optional LLM defaults (the Settings page overrides these):
+      # LLM_BASE_URL: "https://api.openai.com/v1"
+      # LLM_API_KEY: "sk-..."
+      # LLM_MODEL: "gpt-4o-mini"
+    volumes:
+      - ./harmonic-data:/data
+    labels:
+      org.opencontainers.image.title: "Harmonic"

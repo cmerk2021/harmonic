@@ -1,0 +1,11 @@
+fastapi==0.115.*
+uvicorn[standard]==0.32.*
+sqlalchemy==2.0.*
+httpx==0.28.*
+cryptography>=43
+itsdangerous==2.2.*
+openai>=1.50,<2
+pillow>=10
+cairosvg>=2.7,<3
+defusedxml==0.7.*
+python-multipart>=0.0.12
