@@ -73,19 +73,40 @@ def _models() -> Optional[dict[str, Any]]:
     return out
 
 
-def analyze_file(path: str) -> dict[str, Any]:
+ANALYSIS_SECONDS = 240  # analyze (at most) the middle 4 minutes
+
+
+def load_segment(path: str, duration: Optional[float]):  # type: ignore[no-untyped-def]
+    """Decode only the middle ANALYSIS_SECONDS of the file at 44.1 kHz mono.
+
+    Decoding the whole file (and decoding it a second time at 16 kHz, as v1.0.x did)
+    made memory grow with track length: long tracks/DJ mixes could get the worker
+    OOM-killed. EasyLoader with replayGain=-6 is sample-identical to MonoLoader.
+    """
+    import essentia.standard as es
+
+    if duration and duration > ANALYSIS_SECONDS + 10:
+        start = (duration - ANALYSIS_SECONDS) / 2
+        audio = es.EasyLoader(filename=path, sampleRate=44100, startTime=start, endTime=start + ANALYSIS_SECONDS, replayGain=-6.0)()
+        if audio.size >= 44100 * 2:
+            return audio
+        # Bad duration metadata: fall through to a full decode.
+    audio = es.MonoLoader(filename=path, sampleRate=44100)()
+    max_len = 44100 * ANALYSIS_SECONDS
+    if audio.size > max_len:
+        s0 = (audio.size - max_len) // 2
+        audio = audio[s0 : s0 + max_len].copy()
+    return audio
+
+
+def analyze_file(path: str, duration: Optional[float] = None, use_models: bool = True) -> dict[str, Any]:
     """Return audio features. Raises on undecodable audio."""
     import essentia.standard as es
     import numpy as np
 
-    audio44 = es.MonoLoader(filename=path, sampleRate=44100)()
+    audio44 = load_segment(path, duration)
     if audio44.size < 44100 * 2:
         raise ValueError("Audio too short or could not be decoded")
-    # Limit analysis to the middle 4 minutes for speed.
-    max_len = 44100 * 240
-    if audio44.size > max_len:
-        start = (audio44.size - max_len) // 2
-        audio44 = audio44[start : start + max_len]
 
     res: dict[str, Any] = {}
     bpm, _beats, conf, _est, _intervals = es.RhythmExtractor2013(method="multifeature")(audio44)
@@ -107,7 +128,7 @@ def analyze_file(path: str) -> dict[str, Any]:
     # Energy heuristic: loudness + onset density + spectral flux-ish via RMS variance.
     rms = float(np.sqrt(np.mean(audio44 ** 2)))
     try:
-        onset_rate, _ = es.OnsetRate()(audio44)
+        _onsets, onset_rate = es.OnsetRate()(audio44)  # returns (onset times, rate)
     except Exception:  # noqa: BLE001
         onset_rate = 3.0
     loud_n = _clamp((res["loudness"] + 30) / 25)
@@ -116,12 +137,10 @@ def analyze_file(path: str) -> dict[str, Any]:
     res["energy"] = round(_clamp(0.5 * loud_n + 0.3 * onset_n + 0.2 * tempo_n), 3)
     res["rms"] = round(rms, 4)
 
-    models = _models()
+    models = _models() if use_models else None
     if models:
-        audio16 = es.MonoLoader(filename=path, sampleRate=16000, resampleQuality=4)()
-        if audio16.size > 16000 * 240:
-            s0 = (audio16.size - 16000 * 240) // 2
-            audio16 = audio16[s0 : s0 + 16000 * 240]
+        # Resample the already-decoded segment instead of decoding the file again.
+        audio16 = es.Resample(inputSampleRate=44100, outputSampleRate=16000, quality=4)(audio44)
         emb = models["embed"](audio16)
         cls: dict[str, Any] = {}
         for name, val in models.items():

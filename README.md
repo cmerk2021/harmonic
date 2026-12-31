@@ -108,6 +108,13 @@ Edit `backend/app/data/presets.json`. Static cards go in `static`. Era and genre
 - **Audio analysis** looks at the middle 4 minutes of each track, to save time.
 - **Migrations** use a small versioned migration list (`schema_version` table) instead of Alembic, to keep the container simple.
 
+### Memory and analysis concurrency
+
+Each analysis worker uses about **1.1–1.3 GB of RAM** with the mood/genre models loaded, or about 450 MB without them. Harmonic reads the container's memory limit when learning starts:
+- It lowers "Analysis concurrency" if the setting wouldn't fit.
+- Below about 1.7 GB, it skips the neural models and still analyzes BPM, key, energy and loudness.
+- If a worker is still killed, the songs it was working on are retried once. Repeated crashes stop the job with a clear message and leave the songs *unlearned*, not failed.
+
 ## Known limitations
 
 - Audio analysis needs `essentia-tensorflow`, which only ships x86-64 Linux wheels. That's fine here, because the image is amd64-only. Local development on other platforms skips audio analysis.

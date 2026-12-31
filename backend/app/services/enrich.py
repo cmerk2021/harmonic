@@ -22,18 +22,72 @@ from .users import admin_user, client_for
 
 log = logging.getLogger(__name__)
 
-_pool: Optional[ProcessPoolExecutor] = None
+class AnalysisCrashed(RuntimeError):
+    """An analysis worker process died (OOM kill, segfault, illegal instruction…)."""
 
 
-def _executor(n: int) -> ProcessPoolExecutor:
-    global _pool
-    if _pool is None or getattr(_pool, "_max_workers", 0) != n:
-        if _pool:
-            _pool.shutdown(wait=False, cancel_futures=True)
+SIGNAL_HINTS = {
+    -9: "killed (SIGKILL), almost always the container running out of memory",
+    -11: "segmentation fault in the audio decoder/analyzer",
+    -4: "illegal instruction (CPU lacks an instruction set Essentia/TensorFlow needs)",
+    -6: "aborted",
+}
+
+
+class AnalysisPool:
+    """Process pool for Essentia analysis that survives worker crashes.
+
+    A crashed worker breaks a ProcessPoolExecutor permanently and fails *every*
+    in-flight task, so on BrokenProcessPool we record why the worker died, rebuild
+    the pool and raise AnalysisCrashed so the caller can retry the song.
+    """
+
+    def __init__(self, workers: int, factory: Optional[Any] = None):
+        self.workers = workers
+        self._factory = factory or self._spawn_pool
+        self._pool: Optional[ProcessPoolExecutor] = None
+        self._generation = 0
+        self.last_crash: Optional[str] = None
+        self._lock = asyncio.Lock()
+
+    def _spawn_pool(self) -> ProcessPoolExecutor:
         import multiprocessing
 
-        _pool = ProcessPoolExecutor(max_workers=n, mp_context=multiprocessing.get_context("spawn"))
-    return _pool
+        return ProcessPoolExecutor(max_workers=self.workers, mp_context=multiprocessing.get_context("spawn"))
+
+    def _get(self) -> tuple[ProcessPoolExecutor, int]:
+        if self._pool is None:
+            self._pool = self._factory()
+            self._generation += 1
+        return self._pool, self._generation
+
+    @staticmethod
+    def _describe(pool: ProcessPoolExecutor) -> str:
+        codes = sorted({p.exitcode for p in (getattr(pool, "_processes", None) or {}).values() if p.exitcode not in (None, 0)})
+        if not codes:
+            return "worker process terminated abruptly"
+        return "; ".join(f"worker exited with code {c}: {SIGNAL_HINTS.get(c, 'crashed')}" for c in codes)
+
+    async def run(self, fn: Any, *args: Any) -> Any:
+        from concurrent.futures.process import BrokenProcessPool
+
+        async with self._lock:
+            pool, gen = self._get()
+        try:
+            return await asyncio.get_running_loop().run_in_executor(pool, fn, *args)
+        except BrokenProcessPool:
+            async with self._lock:
+                if gen == self._generation and self._pool is pool:  # first task to notice rebuilds
+                    self.last_crash = self._describe(pool)
+                    log.warning("analysis worker crashed (%s); restarting pool", self.last_crash)
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    self._pool = None
+            raise AnalysisCrashed(self.last_crash or "worker process terminated abruptly")
+
+    def shutdown(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
 
 
 TAG_SYSTEM = """You are a meticulous music librarian. For each song you receive (with any audio analysis and community tags), return descriptive metadata.
@@ -159,6 +213,39 @@ def apply_audio(s: Song, r: dict[str, Any]) -> None:
     s.sources = src
 
 
+MAX_CONSECUTIVE_CRASHES = 4
+WORKER_MEMORY_MB = 1300  # measured peak ~1.1 GB per worker with the TensorFlow models loaded
+DSP_WORKER_MEMORY_MB = 550  # measured peak ~430 MB without the models (BPM/key/loudness only)
+
+
+def available_memory_mb() -> Optional[int]:
+    """Memory available to this container: cgroup limit (v2/v1) or host MemAvailable."""
+    try:
+        for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+            p = Path(path)
+            if p.exists():
+                raw = p.read_text().strip()
+                if raw.isdigit() and int(raw) < 1 << 60:
+                    limit = int(raw) // 2**20
+                    used_p = p.with_name("memory.current" if "max" in path else "memory.usage_in_bytes")
+                    used = int(used_p.read_text().strip()) // 2**20 if used_p.exists() else 0
+                    return max(limit - used, 0)
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def safe_concurrency(requested: int, mem_mb: Optional[int]) -> int:
+    if mem_mb is None:
+        return requested
+    fits = max(1, (mem_mb - 400) // WORKER_MEMORY_MB)  # keep ~400 MB for the web app itself
+    return max(1, min(requested, fits))
+POOL_FACTORY: Optional[Any] = None  # tests inject a fake executor factory
+
+
 class Learner:
     def __init__(self, ctl: JobControl, params: dict[str, Any]):
         self.ctl = ctl
@@ -168,6 +255,11 @@ class Learner:
         self.started = time.monotonic()
         self.batch: list[str] = []
         self.batch_lock = asyncio.Lock()
+        self.pool: Optional[AnalysisPool] = None
+        self.retried: dict[str, int] = {}
+        self.use_models = True
+        self.consecutive_crashes = 0
+        self.abort_reason: Optional[str] = None
 
     async def run(self) -> dict[str, Any]:
         with session_scope() as db:
@@ -203,12 +295,31 @@ class Learner:
         queue: asyncio.Queue[str] = asyncio.Queue()
         for sid in todo:
             queue.put_nowait(sid)
-        workers = [asyncio.create_task(self.worker(queue)) for _ in range(self.concurrency)]
-        await asyncio.gather(*workers)
-        await self.flush_batch(force=True)
+        if self.use_audio:
+            mem = available_memory_mb()
+            safe = safe_concurrency(self.concurrency, mem)
+            if safe < self.concurrency:
+                self.ctl.event(f"Only ~{mem} MB of memory available: using {safe} analysis worker(s) instead of {self.concurrency} "
+                               f"(each needs ~{WORKER_MEMORY_MB} MB).", level="warn")
+                self.concurrency = safe
+            if mem is not None and mem - 400 < WORKER_MEMORY_MB and mem - 400 >= DSP_WORKER_MEMORY_MB:
+                self.use_models = False
+                self.ctl.event(f"Only ~{mem} MB of memory available: skipping the mood/genre neural models "
+                               "(BPM, key, energy and loudness are still analyzed). Give the container ≥2 GB to enable them.", level="warn")
+            self.pool = AnalysisPool(self.concurrency, (lambda: POOL_FACTORY(self.concurrency)) if POOL_FACTORY else None)
+        try:
+            workers = [asyncio.create_task(self.worker(queue)) for _ in range(self.concurrency)]
+            await asyncio.gather(*workers)
+            await self.flush_batch(force=True)
+        finally:
+            if self.pool:
+                self.pool.shutdown()  # free ~1 GB of RAM per worker between jobs
+        with session_scope() as db:
+            db.query(Song).filter(Song.status == "learning").update({Song.status: "unlearned"})
+        if self.abort_reason:
+            self.ctl.update(current=None)
+            raise RuntimeError(self.abort_reason)
         if self.ctl.cancelled:
-            with session_scope() as db:
-                db.query(Song).filter(Song.status == "learning").update({Song.status: "unlearned"})
             self.ctl.event("Learning cancelled.")
         else:
             self.ctl.event(f"Learning finished: {self.done} learned, {self.failed} failed.")
@@ -216,24 +327,46 @@ class Learner:
         return {"learned": self.done, "failed": self.failed}
 
     async def worker(self, queue: "asyncio.Queue[str]") -> None:
-        while not queue.empty():
+        while not queue.empty() and not self.abort_reason:
             if not await self.ctl.checkpoint():
                 return
             sid = queue.get_nowait()
             try:
                 await self.stage1(sid)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("learning %s failed: %s", sid, exc)
-                with session_scope() as db:
-                    s = db.get(Song, sid)
-                    if s:
-                        s.status, s.error = "failed", str(exc)[:500]
-                self.failed += 1
-                self._progress()
+            except AnalysisCrashed as exc:
+                # A crash fails every in-flight song, not only the culprit: retry each once.
+                self.consecutive_crashes += 1
+                if self.consecutive_crashes >= MAX_CONSECUTIVE_CRASHES:
+                    self.abort_reason = (
+                        f"Audio analysis keeps crashing ({exc}). Learning was stopped and no songs were marked failed. "
+                        "Lower 'Analysis concurrency' in Settings (each worker needs ~1.2 GB RAM), give the container "
+                        "more memory, or turn off audio analysis to learn with tags + LLM only.")
+                    self.ctl.event(self.abort_reason, level="error")
+                    return
+                retries = self.retried.get(sid, 0)
+                if retries < 1:
+                    self.retried[sid] = retries + 1
+                    self.ctl.event(f"Analysis worker crashed ({exc}); restarted it and will retry the song.", level="warn")
+                    queue.put_nowait(sid)
+                else:
+                    self._fail(sid, f"Audio analysis crashed twice on this song: {exc}")
                 continue
+            except Exception as exc:  # noqa: BLE001
+                self._fail(sid, str(exc) or exc.__class__.__name__)
+                continue
+            self.consecutive_crashes = 0
             async with self.batch_lock:
                 self.batch.append(sid)
             await self.flush_batch()
+
+    def _fail(self, sid: str, error: str) -> None:
+        log.warning("learning %s failed: %s", sid, error)
+        with session_scope() as db:
+            s = db.get(Song, sid)
+            if s:
+                s.status, s.error = "failed", error[:500]
+        self.failed += 1
+        self._progress()
 
     async def stage1(self, sid: str) -> None:
         with session_scope() as db:
@@ -241,15 +374,15 @@ class Learner:
             if not s:
                 return
             s.status, s.error = "learning", None
-            title, artist, mbid = s.title, s.artist, s.musicbrainz_id
+            title, artist, mbid, duration = s.title, s.artist, s.musicbrainz_id, s.duration
             self.ctl.update(current={"id": s.id, "title": s.title, "artist": s.artist})
         # 1. audio
         if self.use_audio:
+            assert self.pool is not None
             with tempfile.TemporaryDirectory(prefix="harmonic-") as td:
                 path = Path(td) / "audio"
                 await self.client.download(sid, path)
-                loop = asyncio.get_running_loop()
-                result = await loop.run_in_executor(_executor(self.concurrency), audio.analyze_file, str(path))
+                result = await self.pool.run(audio.analyze_file, str(path), float(duration) if duration else None, self.use_models)
             with session_scope() as db:
                 s = db.get(Song, sid)
                 if s:

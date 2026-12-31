@@ -101,7 +101,7 @@ export default function SettingsPage() {
       <section className="card space-y-4">
         <h2 className="text-lg font-bold">Learning</h2>
         <div className="grid gap-4 md:grid-cols-3">
-          <Field k="learn_concurrency" label="Analysis concurrency" s={s} set={set} type="number" hint="Songs analyzed in parallel (CPU)" />
+          <Field k="learn_concurrency" label="Analysis concurrency" s={s} set={set} type="number" hint="Songs analyzed in parallel. Each worker needs ~1.3 GB RAM; capped automatically to fit the container." />
           <Field k="tag_batch_size" label="LLM tagging batch size" s={s} set={set} type="number" />
           <Field k="sync_interval_hours" label="Sync interval (hours)" s={s} set={set} type="number" hint="0 disables scheduled sync" />
         </div>

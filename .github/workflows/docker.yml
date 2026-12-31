@@ -69,6 +69,29 @@ jobs:
             org.opencontainers.image.title=Harmonic
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
+      - name: Build image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: harmonic:ci
+          cache-from: type=gha
+
+      - name: Smoke test real audio analysis in the image
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          mkdir -p e2e && cd e2e
+          ffmpeg -loglevel error -f lavfi -i "sine=frequency=220:duration=240" -f lavfi -i "anoisesrc=d=240:a=0.1" -filter_complex amix=inputs=2 -ac 2 -ar 44100 -b:a 192k audio.mp3
+          ffmpeg -loglevel error -f lavfi -i "sine=frequency=330:duration=1200" -f lavfi -i "anoisesrc=d=1200:a=0.2" -filter_complex amix=inputs=2 -ac 2 -ar 44100 -b:a 192k long.mp3
+          head -c 300000 /dev/urandom > garbage.bin
+          cp ../backend/tests/e2e/learn_in_image.py .
+          docker run --rm -v $PWD:/w -e CONC=2 harmonic:ci python /w/learn_in_image.py | tee out.txt
+          grep -q "RESULT run: {'learned': 4, 'failed': 1}" out.txt
+          grep -q "RESULT song bad: failed" out.txt
+          docker run --rm --memory=1g --memory-swap=1g -v $PWD:/w -e CONC=1 harmonic:ci python /w/learn_in_image.py | tee out1g.txt
+          grep -q "RESULT run: {'learned': 4, 'failed': 1}" out1g.txt
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
