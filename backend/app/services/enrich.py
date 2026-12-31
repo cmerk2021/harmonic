@@ -18,6 +18,7 @@ from . import settings as settings_svc
 from .jobs import JobControl, manager
 from .llm import LLMSettings, OpenAIBackend, parse_json_loose
 from .musictheory import to_camelot
+from .subsonic import SubsonicError
 from .users import admin_user, client_for
 
 log = logging.getLogger(__name__)
@@ -359,6 +360,20 @@ class Learner:
                 self.batch.append(sid)
             await self.flush_batch()
 
+    async def fetch_audio(self, sid: str, suffix: Optional[str], path: Path) -> None:
+        mode = str(self.st.get("audio_transcode") or "auto")
+        if audio.needs_transcode(suffix, mode):
+            fmt = str(self.st.get("audio_transcode_format") or "mp3")
+            try:
+                await self.client.download_transcoded(sid, path, fmt, int(self.st.get("audio_transcode_bitrate") or 320))
+            except SubsonicError as exc:
+                raise RuntimeError(f"Navidrome could not transcode this {suffix or 'unknown'} file to {fmt}: {exc}") from exc
+        else:
+            await self.client.download(sid, path)
+        problem = audio.sniff_unsupported(str(path))
+        if problem:
+            raise RuntimeError(problem)
+
     def _fail(self, sid: str, error: str) -> None:
         log.warning("learning %s failed: %s", sid, error)
         with session_scope() as db:
@@ -374,14 +389,14 @@ class Learner:
             if not s:
                 return
             s.status, s.error = "learning", None
-            title, artist, mbid, duration = s.title, s.artist, s.musicbrainz_id, s.duration
+            title, artist, mbid, duration, suffix = s.title, s.artist, s.musicbrainz_id, s.duration, s.suffix
             self.ctl.update(current={"id": s.id, "title": s.title, "artist": s.artist})
         # 1. audio
         if self.use_audio:
             assert self.pool is not None
             with tempfile.TemporaryDirectory(prefix="harmonic-") as td:
                 path = Path(td) / "audio"
-                await self.client.download(sid, path)
+                await self.fetch_audio(sid, suffix, path)
                 result = await self.pool.run(audio.analyze_file, str(path), float(duration) if duration else None, self.use_models)
             with session_scope() as db:
                 s = db.get(Song, sid)

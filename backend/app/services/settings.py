@@ -36,6 +36,11 @@ DEFAULTS: dict[str, Any] = {
     "transition_min_genre_overlap": 0.0,
     "flow_retries": 2,
     "audio_analysis_enabled": True,
+    # How audio is fetched for analysis: "auto" = original file for formats Essentia decodes
+    # reliably, Navidrome transcode for everything else; "always" = always transcode; "never" = always original.
+    "audio_transcode": "auto",
+    "audio_transcode_format": "mp3",
+    "audio_transcode_bitrate": 320,
 }
 
 

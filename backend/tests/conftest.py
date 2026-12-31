@@ -34,6 +34,8 @@ class FakeNavidrome:
         self.playlists: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, list[tuple[str, str]]]] = []
         self.cover_supported = True
+        self.audio: dict[str, bytes] = {}
+        self.transcoding = True
         self._n = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -59,6 +61,14 @@ class FakeNavidrome:
         one = lambda k: p.get(k, [None])[0]  # noqa: E731
         if endpoint == "ping":
             return self.ok({})
+        if endpoint in ("download", "stream"):
+            sid, fmt = one("id"), one("format")
+            src = self.audio.get(sid, b"ID3fake-mp3")
+            if endpoint == "stream" and fmt and fmt != "raw":
+                if not self.transcoding:
+                    return self.ok({"status": "failed", "error": {"code": 0, "message": "transcoding unavailable"}})
+                return httpx.Response(200, content=b"ID3transcoded-" + fmt.encode(), headers={"content-type": "audio/mpeg"})
+            return httpx.Response(200, content=src, headers={"content-type": "application/octet-stream"})
         if endpoint == "getUser":
             return self.ok({"user": {"username": u, "adminRole": self.users[u][1]}})
         if endpoint == "search3":

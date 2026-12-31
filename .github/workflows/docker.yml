@@ -85,12 +85,15 @@ jobs:
           ffmpeg -loglevel error -f lavfi -i "sine=frequency=220:duration=240" -f lavfi -i "anoisesrc=d=240:a=0.1" -filter_complex amix=inputs=2 -ac 2 -ar 44100 -b:a 192k audio.mp3
           ffmpeg -loglevel error -f lavfi -i "sine=frequency=330:duration=1200" -f lavfi -i "anoisesrc=d=1200:a=0.2" -filter_complex amix=inputs=2 -ac 2 -ar 44100 -b:a 192k long.mp3
           head -c 300000 /dev/urandom > garbage.bin
+          ffmpeg -loglevel error -i audio.mp3 -c:a libopus -b:a 128k audio.opus
+          ffmpeg -loglevel error -i audio.opus -c:a libmp3lame -b:a 320k audio_from_opus.mp3
           cp ../backend/tests/e2e/learn_in_image.py .
           docker run --rm -v $PWD:/w -e CONC=2 harmonic:ci python /w/learn_in_image.py | tee out.txt
-          grep -q "RESULT run: {'learned': 4, 'failed': 1}" out.txt
+          grep -q "RESULT run: {'learned': 5, 'failed': 1}" out.txt
           grep -q "RESULT song bad: failed" out.txt
+          grep -q "RESULT song op: learned" out.txt
           docker run --rm --memory=1g --memory-swap=1g -v $PWD:/w -e CONC=1 harmonic:ci python /w/learn_in_image.py | tee out1g.txt
-          grep -q "RESULT run: {'learned': 4, 'failed': 1}" out1g.txt
+          grep -q "RESULT run: {'learned': 5, 'failed': 1}" out1g.txt
 
       - name: Build and push
         uses: docker/build-push-action@v6

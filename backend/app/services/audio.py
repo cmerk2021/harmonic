@@ -73,6 +73,33 @@ def _models() -> Optional[dict[str, Any]]:
     return out
 
 
+# Formats verified to decode with the Essentia build in the image (tests/e2e). Opus is NOT
+# supported and can crash the decoder outright, so it (and anything unknown) is transcoded.
+NATIVE_SUFFIXES = {"mp3", "flac", "wav", "wave", "aif", "aiff", "m4a", "mp4", "aac"}
+
+
+def needs_transcode(suffix: Optional[str], mode: str = "auto") -> bool:
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    return (suffix or "").lower().lstrip(".") not in NATIVE_SUFFIXES
+
+
+def sniff_unsupported(path: str) -> Optional[str]:
+    """Cheap header check run *before* Essentia, so a bad file fails cleanly instead of crashing a worker."""
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    if not head:
+        return "Downloaded file is empty"
+    if b"OpusHead" in head:
+        return ("File is Opus, which the audio analyzer can't decode. Navidrome did not transcode it: check that "
+                "Navidrome has an MP3 transcoding configured (Settings → Transcodings) and ffmpeg available.")
+    if head.lstrip()[:1] in (b"{", b"<"):
+        return "Server returned an error page instead of audio"
+    return None
+
+
 ANALYSIS_SECONDS = 240  # analyze (at most) the middle 4 minutes
 
 
@@ -104,6 +131,9 @@ def analyze_file(path: str, duration: Optional[float] = None, use_models: bool =
     import essentia.standard as es
     import numpy as np
 
+    problem = sniff_unsupported(path)
+    if problem:
+        raise ValueError(problem)
     audio44 = load_segment(path, duration)
     if audio44.size < 44100 * 2:
         raise ValueError("Audio too short or could not be decoded")

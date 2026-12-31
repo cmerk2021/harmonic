@@ -207,31 +207,54 @@ class NavidromeClient:
             raise SubsonicError("Cover art not available")
         return r.content, r.headers.get("content-type", "image/jpeg")
 
+    async def _fetch(self, endpoint: str, extra: dict[str, Any], dest: Path, max_bytes: int) -> str:
+        """GET a binary endpoint into ``dest``; returns the response content-type."""
+        params = auth_params(self.username, self.password)
+        params.update({k: str(v) for k, v in extra.items()})
+        async with _semaphore():
+            async with self._client(timeout=600) as c:
+                async with c.stream("GET", f"{self.base_url}/rest/{endpoint}", params=params) as r:
+                    ctype = r.headers.get("content-type", "")
+                    if r.status_code != 200 or "json" in ctype or "xml" in ctype:
+                        detail = ""
+                        if "json" in ctype:
+                            try:
+                                detail = ": " + (__import__("json").loads(await r.aread())["subsonic-response"]["error"]["message"])
+                            except Exception:  # noqa: BLE001
+                                pass
+                        raise SubsonicError(f"{endpoint} failed (HTTP {r.status_code}){detail}")
+                    size = 0
+                    with dest.open("wb") as f:
+                        async for chunk in r.aiter_bytes(65536):
+                            size += len(chunk)
+                            if size > max_bytes:
+                                raise SubsonicError("File too large to analyze")
+                            f.write(chunk)
+                    if size == 0:
+                        raise SubsonicError(f"{endpoint} returned an empty file")
+                    return ctype
+
     async def download(self, song_id: str, dest: Path, max_bytes: int = 400 * 1024 * 1024) -> Path:
-        """Stream a song to ``dest``. Uses stream with format=raw (falls back to download)."""
+        """Original file bytes (download endpoint, falling back to stream?format=raw)."""
         last: Exception | None = None
-        for endpoint, extra in (("download", {}), ("stream", {"format": "raw"})):
-            params = auth_params(self.username, self.password)
-            params.update({"id": song_id, **extra})
+        for endpoint, extra in (("download", {"id": song_id}), ("stream", {"id": song_id, "format": "raw"})):
             try:
-                async with _semaphore():
-                    async with self._client(timeout=300) as c:
-                        async with c.stream("GET", f"{self.base_url}/rest/{endpoint}", params=params) as r:
-                            ctype = r.headers.get("content-type", "")
-                            if r.status_code != 200 or "json" in ctype or "xml" in ctype:
-                                last = SubsonicError(f"{endpoint} failed (HTTP {r.status_code})")
-                                continue
-                            size = 0
-                            with dest.open("wb") as f:
-                                async for chunk in r.aiter_bytes(65536):
-                                    size += len(chunk)
-                                    if size > max_bytes:
-                                        raise SubsonicError("File too large to analyze")
-                                    f.write(chunk)
+                await self._fetch(endpoint, extra, dest, max_bytes)
                 return dest
+            except SubsonicError as exc:
+                last = exc
             except httpx.HTTPError as exc:
                 last = UnreachableError(f"Download failed: {exc}")
         raise last or SubsonicError("Download failed")
+
+    async def download_transcoded(self, song_id: str, dest: Path, fmt: str = "mp3", bitrate: int = 320,
+                                  max_bytes: int = 400 * 1024 * 1024) -> Path:
+        """Ask the server to transcode (Subsonic stream?format=...). Needs ffmpeg on the Navidrome side."""
+        try:
+            await self._fetch("stream", {"id": song_id, "format": fmt, "maxBitRate": bitrate, "estimateContentLength": "false"}, dest, max_bytes)
+        except httpx.HTTPError as exc:
+            raise UnreachableError(f"Transcoded download failed: {exc}") from exc
+        return dest
 
     # ------------------------------------------------------- native API
     async def native_token(self) -> str:

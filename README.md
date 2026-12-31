@@ -108,6 +108,10 @@ Edit `backend/app/data/presets.json`. Static cards go in `static`. Era and genre
 - **Audio analysis** looks at the middle 4 minutes of each track, to save time.
 - **Migrations** use a small versioned migration list (`schema_version` table) instead of Alembic, to keep the container simple.
 
+### Audio formats
+
+Essentia in the image decodes MP3, FLAC, WAV/AIFF, AAC/M4A and Ogg Vorbis. It **cannot decode Opus**. For any format it can't handle (Opus, Ogg, WMA, APE, …), Harmonic asks Navidrome to transcode the song through the Subsonic `stream?format=mp3` endpoint, so your files are never touched. This needs a matching transcoding in Navidrome (**Settings → Transcodings**; MP3 is included by default) and ffmpeg on the Navidrome host (bundled in the official image). You can change this under **Settings → Learning → Transcode for analysis**: *Auto* (default), *Always*, or *Never*.
+
 ### Memory and analysis concurrency
 
 Each analysis worker uses about **1.1–1.3 GB of RAM** with the mood/genre models loaded, or about 450 MB without them. Harmonic reads the container's memory limit when learning starts:

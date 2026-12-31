@@ -108,6 +108,30 @@ export default function SettingsPage() {
         <Field k="lastfm_api_key" label="Last.fm API key (optional)" s={s} set={set} type="password" />
         <Toggle checked={!!s.musicbrainz_enabled} onChange={(v) => set("musicbrainz_enabled", v)} label="Use MusicBrainz tags" hint="Rate limited to 1 request/second." />
         <Toggle checked={!!s.audio_analysis_enabled} onChange={(v) => set("audio_analysis_enabled", v)} label="Audio analysis (Essentia)" hint="Downloads each song from Navidrome temporarily to analyze BPM, key, energy…" />
+        <div className="grid gap-4 md:grid-cols-3">
+          <div>
+            <label className="label" htmlFor="audio_transcode">
+              Transcode for analysis
+            </label>
+            <select id="audio_transcode" className="input" value={s.audio_transcode} onChange={(e) => set("audio_transcode", e.target.value)}>
+              <option value="auto">Auto: only formats the analyzer can't read (Opus, Ogg, WMA…)</option>
+              <option value="always">Always transcode</option>
+              <option value="never">Never (original files only)</option>
+            </select>
+            <p className="mt-1 text-xs muted">Navidrome does the transcoding, so it needs a matching transcoding configured (it has MP3 by default).</p>
+          </div>
+          <div>
+            <label className="label" htmlFor="audio_transcode_format">
+              Transcode format
+            </label>
+            <select id="audio_transcode_format" className="input" value={s.audio_transcode_format} onChange={(e) => set("audio_transcode_format", e.target.value)}>
+              <option value="mp3">MP3</option>
+              <option value="flac">FLAC</option>
+              <option value="aac">AAC</option>
+            </select>
+          </div>
+          <Field k="audio_transcode_bitrate" label="Transcode bitrate (kbps)" s={s} set={set} type="number" hint="Max bitrate requested from Navidrome" />
+        </div>
       </section>
 
       <section className="card space-y-4">
