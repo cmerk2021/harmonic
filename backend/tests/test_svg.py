@@ -48,3 +48,22 @@ def test_rasterize_and_fallback():
     fb = fallback_cover("Late Night Drive")
     assert Image.open(io.BytesIO(fb)).size == (1000, 1000)
     assert fb == fallback_cover("Late Night Drive")  # deterministic
+
+
+def test_pick_seed_avoids_recent(tmp_path, monkeypatch):
+    import random
+
+    from app.config import config
+    from app.services import covers
+
+    monkeypatch.setattr(config, "data_dir", tmp_path)
+    seen = [covers.pick_seed(random.Random(i))["method"] for i in range(covers.HISTORY_KEEP)]
+    half = len(covers.SEED_AXES["method"]) // 2
+    for i in range(half, len(seen)):
+        assert seen[i] not in seen[i - half:i]
+    assert set(covers.pick_seed()) == set(covers.SEED_AXES)
+
+
+def test_move_comment_survives_sanitize():
+    svg = '<svg xmlns="http://www.w3.org/2000/svg"><!-- default: neon | move: stamp --><text>x</text></svg>'
+    assert "<text" in sanitize_svg(svg)

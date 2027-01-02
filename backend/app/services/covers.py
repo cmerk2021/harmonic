@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import logging
+import random
 import re
 import textwrap
 import uuid
@@ -143,18 +145,113 @@ def fallback_cover(title: str, seed: str = "", moods: Optional[list[str]] = None
     return buf.getvalue()
 
 
+# --- Creative direction (adapted from mankidev/antialgorithm) -------------------------------------------------
+# A random seed picks a starting point per axis so the model can't fall back on its average answer; recent picks
+# are remembered so consecutive covers don't look alike. The model must name the obvious default, then avoid it.
+SEED_AXES: dict[str, list[str]] = {
+    "method": [
+        "risograph print with two misregistered inks", "woodcut / linocut with gouged white lines", "rubber-stamp and ink pad",
+        "torn-paper collage", "cyanotype / photogram silhouettes", "xerox photocopy with toner streaks", "screen-printed gig poster",
+        "blueprint or technical diagram", "scientific instrument readout in false color", "pixel / dot-matrix display",
+        "embroidery or cross-stitch grid", "stained glass with lead lines", "chalk on slate", "sticker sheet and price labels",
+        "cut-out paper shapes with cast shadows", "oscilloscope / waveform trace", "map or topographic contour lines",
+        "packaging label from a fictional product", "ransom-note lettering", "single-stroke brush ink painting",
+    ],
+    "palette": [
+        "two inks on an unbleached ground", "one saturated color plus black", "faded sun-bleached pastels", "night-time neon on near-black",
+        "earth pigments only", "a mismatched pair (e.g. mustard + teal)", "monochrome with one violation", "CMYK primaries only",
+        "colors taken from one specific object related to the playlist", "high-key washed-out whites and greys",
+    ],
+    "composition": [
+        "huge crop, subject cut off by the edge", "tiny subject in a vast empty field", "strict grid broken in one place",
+        "diagonal split", "concentric / radial", "stacked horizontal bands", "off-center, heavy corner", "dense pattern with one hole",
+        "a single giant shape", "scattered small marks like a star chart",
+    ],
+    "type": [
+        "title set vertically along one edge", "title huge and cropped by the canvas", "title tiny, like a catalogue number",
+        "hand-drawn irregular letters built from <path>/<rect>", "title repeated and stepped across the canvas",
+        "title as a stamped label, slightly rotated", "title broken into words placed by eye at different sizes",
+        "title overprinted on a shape, partly hidden", "condensed all-caps, tightly stacked",
+    ],
+}
+HISTORY_KEEP = 24  # recent seed values remembered per axis
+
+
+def _history_path() -> Path:
+    return config.data_dir / "cover_history.json"
+
+
+def _load_history() -> dict[str, list[str]]:
+    try:
+        data = json.loads(_history_path().read_text())
+        return {k: [str(x) for x in v] for k, v in data.items() if isinstance(v, list)}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_history(hist: dict[str, list[str]]) -> None:
+    try:
+        _history_path().parent.mkdir(parents=True, exist_ok=True)
+        _history_path().write_text(json.dumps({k: v[-HISTORY_KEEP:] for k, v in hist.items()}))
+    except Exception:  # noqa: BLE001
+        log.debug("could not save cover history", exc_info=True)
+
+
+def pick_seed(rng: Optional[random.Random] = None) -> dict[str, str]:
+    """Random starting point per axis, skipping values used recently; records the pick in the history file."""
+    rng = rng or random.Random()
+    hist = _load_history()
+    seed: dict[str, str] = {}
+    for axis, options in SEED_AXES.items():
+        recent = set(hist.get(axis, [])[-max(1, len(options) // 2):])
+        fresh = [o for o in options if o not in recent] or options
+        seed[axis] = rng.choice(fresh)
+        hist.setdefault(axis, []).append(seed[axis])
+    _save_history(hist)
+    return seed
+
+
+_MOVE_RE = re.compile(r"<!--\s*default:(.*?)\|\s*move:(.*?)-->", re.I | re.S)
+
+DIRECTION = """CREATIVE DIRECTION (follow this; it exists to avoid generic AI-looking covers):
+1. Before designing, identify the obvious default cover for this playlist (the one most designers/models would make first, e.g. a
+   glowing gradient with neon shapes, centered sans-serif title, vaporwave sun, a vinyl record, headphones or waveform clichés).
+   Do NOT make that. Swapping it for its exact opposite doesn't count either.
+2. Start from this random seed and bend it toward the playlist; drop an axis only if it truly doesn't fit:
+   - method: {method}
+   - palette: {palette}
+   - composition: {composition}
+   - type: {type}
+3. Every major choice must be justified by a concrete fact about THIS playlist (its title, mood, genres, energy, or description), not by taste.
+4. Avoid the "AI finish": smooth glossy gradients, soft glow, perfect symmetry, even spacing, repeating tiles, default fonts.
+   Prefer marks belonging to the chosen method: misregistration, uneven ink, broken edges, grain, irregular hand-placed geometry.
+   Keep these marks sparse; the title must stay legible."""
+
 SVG_PROMPT = """Design album-cover art for a music playlist as a single SVG.
 Requirements:
 - Return ONLY the SVG markup: one <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"> element.
-- Square, abstract / geometric / typographic. Bold colors that express the mood. Use gradients and shapes.
-- Include the playlist title as large, legible <text> (font-family sans-serif), wrapped onto multiple lines if long.
+- Begin the SVG with one comment, exactly: <!-- default: (the obvious cover you are avoiding) | move: (your main creative move and why, one sentence) -->
+- Square. Include the playlist title as legible <text> (font-family sans-serif / serif / monospace as suits the method), or
+  letters drawn from paths. Keep the title fully inside the canvas unless cropping it is a deliberate part of the design.
+- Roughness/texture via allowed filters (feTurbulence + feDisplacementMap for wobbly edges, feColorMatrix for grain) and irregular hand-placed paths.
 - No external resources, no images, no <script>, no <foreignObject>, no event handlers, no CSS @import.
+
+{direction}
 
 Playlist title: {name}
 Description: {description}
 Dominant moods: {moods}
 Dominant genres: {genres}
 Average energy (0-1): {energy}"""
+
+IMAGE_PROMPT_REQUEST = """Write a single vivid prompt (max 90 words) for an image model to create square album art for this playlist.
+No text or lettering, no people's faces. Reply with only the prompt.
+
+{direction}
+Translate the direction into concrete visual instructions for the image model (material, lighting, crop, imperfections). Avoid generic
+phrases such as "vibrant", "ethereal", "neon glow", "digital art", "abstract shapes", "gradient".
+
+"""
 
 
 async def generate_cover(settings: dict[str, Any], *, name: str, description: str, moods: list[str], genres: list[str], energy: Optional[float]) -> tuple[bytes, str]:
@@ -166,20 +263,23 @@ async def generate_cover(settings: dict[str, Any], *, name: str, description: st
         return fallback_cover(name, seed, moods), "fallback"
     ctx = {"name": name, "description": description[:400], "moods": ", ".join(moods[:6]) or "n/a",
            "genres": ", ".join(genres[:6]) or "n/a", "energy": f"{energy:.2f}" if energy is not None else "n/a"}
+    direction = DIRECTION.format(**pick_seed())
     if settings.get("cover_mode") == "image":
         try:
-            msg = await backend.chat([{"role": "user", "content": "Write a single vivid prompt (max 80 words) for an image model to create square abstract album art "
-                                       "for this playlist. No text, no people's faces. Reply with only the prompt.\n" + str(ctx)}], temperature=0.8)
+            msg = await backend.chat([{"role": "user", "content": IMAGE_PROMPT_REQUEST.format(direction=direction) + str(ctx)}], temperature=0.8)
             prompt = (msg.get("content") or "").strip()[:900] or f"Abstract album art, {ctx['moods']}, {ctx['genres']}"
             raw = await backend.generate_image(prompt, settings.get("image_base_url") or "", settings.get("image_api_key") or "", settings.get("image_model") or "gpt-image-1")
             return _normalize_png(raw), "image"
         except Exception as exc:  # noqa: BLE001
             log.warning("image cover failed, falling back to SVG: %s", exc)
-    msgs: list[dict[str, Any]] = [{"role": "user", "content": SVG_PROMPT.format(**ctx)}]
+    msgs: list[dict[str, Any]] = [{"role": "user", "content": SVG_PROMPT.format(direction=direction, **ctx)}]
     for attempt in range(3):  # initial + 2 retries
         try:
             msg = await backend.chat(msgs, temperature=0.9)
             content = msg.get("content") or ""
+            m = _MOVE_RE.search(content)
+            if m:
+                log.info("cover move: avoided=%s | move=%s", m.group(1).strip()[:120], m.group(2).strip()[:200])
             svg = sanitize_svg(extract_svg(content))
             return rasterize(svg), "svg"
         except Exception as exc:  # noqa: BLE001
